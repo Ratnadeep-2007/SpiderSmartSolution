@@ -39,10 +39,9 @@ async def harmonize_with_llm(
     Send rows to Gemini for harmonization. Returns corrected rows.
     Falls back to rule-based harmonization if LLM unavailable.
     """
+    groq_key = settings.GROQ_API_KEY or os.getenv("GROQ_API_KEY")
     gemini_key = settings.GEMINI_API_KEY or os.getenv("GEMINI_API_KEY")
-    if not gemini_key:
-        return None
-
+    
     prompt = f"""You are a data harmonization assistant for an inventory records system.
 
 Master entity names: {json.dumps(master_values['entities'])}
@@ -60,8 +59,29 @@ For each row:
 Return a valid JSON array of the corrected rows.
 """
 
+    if groq_key:
+        try:
+            url = "https://api.groq.com/openai/v1/chat/completions"
+            payload = {
+                "model": settings.GROQ_MODEL or "llama-3.3-70b-versatile",
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.1,
+                "response_format": {"type": "json_object"}
+            }
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                resp = await client.post(url, json=payload, headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"})
+            if resp.status_code == 200:
+                data = resp.json()
+                raw_text = data["choices"][0]["message"]["content"]
+                return json.loads(raw_text.strip())
+        except Exception as e:
+            logger.error(f"Groq LLM harmonization failed: {e}")
+
+    if not gemini_key:
+        return None
+
     # Use model cascade fallback starting with gemini-2.5-pro to ensure service liveness
-    for model_name in ["gemini-2.5-pro", "gemini-1.5-pro", "gemini-2.5-flash", "gemini-1.5-flash"]:
+    for model_name in ["gemini-2.5-pro", "gemini-1.5-pro", "gemini-2.0-flash", "gemini-1.5-flash"]:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={gemini_key}"
         payload = {
             "contents": [{"parts": [{"text": prompt}]}],

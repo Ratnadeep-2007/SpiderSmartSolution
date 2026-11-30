@@ -1,12 +1,16 @@
--- SpiderSmart IMS: Reset and Initialize Database Schema
--- Target: Supabase / PostgreSQL 15
+-- SpiderSmart IMS: Consolidated Master Database Initialization Script
+-- Target: Supabase / PostgreSQL 15+
+-- Includes: Core Tables, Warehouse Management, Compliance RAG Engine, Full-Text & Vector Search, Initial Seed Data
 
--- 1. CLEANUP (Drop existing tables to ensure a clean start)
+-- 1. CLEANUP (Drop existing tables cleanly in reverse dependency order)
 DROP TABLE IF EXISTS public.warehouse_bins CASCADE;
 DROP TABLE IF EXISTS public.warehouse_shelves CASCADE;
 DROP TABLE IF EXISTS public.warehouse_aisles CASCADE;
 DROP TABLE IF EXISTS public.warehouse_zones CASCADE;
 DROP TABLE IF EXISTS public.warehouses CASCADE;
+DROP TABLE IF EXISTS public.compliance_queries CASCADE;
+DROP TABLE IF EXISTS public.compliance_policies CASCADE;
+DROP TABLE IF EXISTS public.scheduled_exports CASCADE;
 DROP TABLE IF EXISTS public.auto_classification_rules CASCADE;
 DROP TABLE IF EXISTS public.retention_policies CASCADE;
 DROP TABLE IF EXISTS public.saved_searches CASCADE;
@@ -25,8 +29,9 @@ DROP TABLE IF EXISTS public.users CASCADE;
 
 -- 2. EXTENSIONS
 CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+CREATE EXTENSION IF NOT EXISTS "vector";
 
--- 3. TABLES
+-- 3. CORE & MASTER DATA TABLES
 
 -- Users Table
 CREATE TABLE public.users (
@@ -45,7 +50,7 @@ CREATE TABLE public.users (
 -- Record Types
 CREATE TABLE public.record_types (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    name TEXT NOT NULL,
+    name TEXT UNIQUE NOT NULL,
     description TEXT,
     icon TEXT,
     created_at TIMESTAMPTZ DEFAULT NOW()
@@ -54,7 +59,7 @@ CREATE TABLE public.record_types (
 -- Record Type Fields
 CREATE TABLE public.record_type_fields (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    record_type_id UUID REFERENCES public.record_types(id) ON DELETE CASCADE,
+    record_type_id UUID REFERENCES public.record_types(id) ON DELETE CASCADE NOT NULL,
     name TEXT NOT NULL,
     label TEXT NOT NULL,
     field_type TEXT NOT NULL,
@@ -83,7 +88,7 @@ CREATE TABLE public.entities (
 -- Departments (Master Data)
 CREATE TABLE public.departments (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    entity_id UUID REFERENCES public.entities(id) ON DELETE CASCADE,
+    entity_id UUID REFERENCES public.entities(id) ON DELETE CASCADE NOT NULL,
     name TEXT NOT NULL,
     is_active BOOLEAN DEFAULT TRUE
 );
@@ -91,7 +96,7 @@ CREATE TABLE public.departments (
 -- Locations (Master Data)
 CREATE TABLE public.locations (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    name TEXT NOT NULL,
+    name TEXT UNIQUE NOT NULL,
     is_active BOOLEAN DEFAULT TRUE
 );
 
@@ -109,10 +114,21 @@ CREATE TABLE public.retention_policies (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     name TEXT UNIQUE NOT NULL,
     description TEXT,
-    retention_years SMALLINT NOT NULL,
+    retention_years SMALLINT NOT NULL DEFAULT 7,
     is_active BOOLEAN DEFAULT TRUE,
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+-- Tags
+CREATE TABLE public.tags (
+    slug TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    color TEXT,
+    description TEXT,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- 4. INVENTORY & RECORDS MANAGEMENT
 
 -- Inventory Records
 CREATE TABLE public.inventory_records (
@@ -122,9 +138,9 @@ CREATE TABLE public.inventory_records (
     department_id UUID REFERENCES public.departments(id),
     entity_type_id UUID REFERENCES public.entity_types(id),
     
-    -- Cached strings for search/display
+    -- Cached strings for search & UI performance
     entity TEXT NOT NULL,
-    entity_code TEXT NOT NULL,
+    entity_code VARCHAR(10) NOT NULL,
     department TEXT NOT NULL,
     location TEXT NOT NULL,
     entity_type TEXT,
@@ -138,10 +154,14 @@ CREATE TABLE public.inventory_records (
     legal_hold BOOLEAN DEFAULT FALSE,
     is_active BOOLEAN DEFAULT TRUE,
     custom_fields JSONB DEFAULT '{}',
-    tags TEXT [] DEFAULT '{}',
+    tags TEXT[] DEFAULT '{}',
     category_id UUID REFERENCES public.categories(id),
     retention_policy_id UUID REFERENCES public.retention_policies(id),
     retention_due_date DATE,
+    
+    -- Vector Embedding (768-dim pgvector for semantic search)
+    embedding vector(768),
+    
     created_by UUID REFERENCES public.users(id),
     created_at TIMESTAMPTZ DEFAULT NOW(),
     updated_by UUID REFERENCES public.users(id),
@@ -161,14 +181,14 @@ ALTER TABLE public.inventory_records ADD COLUMN search_vector tsvector GENERATED
 
 CREATE INDEX inventory_search_idx ON public.inventory_records USING GIN (search_vector);
 
--- Record Versions
+-- Record Versions (Matches app/models/record.py RecordVersion)
 CREATE TABLE public.record_versions (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    record_id UUID REFERENCES public.inventory_records(id) ON DELETE CASCADE,
-    version_number INTEGER NOT NULL,
-    snapshot JSONB NOT NULL,
-    changed_by UUID REFERENCES public.users(id),
-    changed_at TIMESTAMPTZ DEFAULT NOW()
+    record_id UUID REFERENCES public.inventory_records(id) ON DELETE CASCADE NOT NULL,
+    version INTEGER NOT NULL,
+    data_snapshot JSONB NOT NULL,
+    created_by UUID REFERENCES public.users(id),
+    created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
 -- Audit Logs
@@ -180,14 +200,14 @@ CREATE TABLE public.audit_logs (
     performed_at TIMESTAMPTZ DEFAULT NOW(),
     ip_address TEXT,
     changes JSONB,
-    tamper_hash TEXT NOT NULL,
-    previous_hash TEXT
+    previous_hash TEXT,
+    tamper_hash TEXT NOT NULL
 );
 
 -- Saved Searches
 CREATE TABLE public.saved_searches (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    user_id UUID REFERENCES public.users(id) ON DELETE CASCADE,
+    user_id UUID REFERENCES public.users(id) ON DELETE CASCADE NOT NULL,
     name TEXT NOT NULL,
     query_params JSONB NOT NULL,
     created_at TIMESTAMPTZ DEFAULT NOW()
@@ -204,16 +224,21 @@ CREATE TABLE public.auto_classification_rules (
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
--- Tags
-CREATE TABLE public.tags (
-    slug TEXT PRIMARY KEY,
-    label TEXT NOT NULL,
-    color TEXT,
-    description TEXT,
+-- Scheduled Exports
+CREATE TABLE public.scheduled_exports (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id UUID REFERENCES public.users(id) ON DELETE CASCADE NOT NULL,
+    report_type VARCHAR(50) NOT NULL,
+    format VARCHAR(10) NOT NULL,
+    schedule_cron VARCHAR(50) NOT NULL,
+    email_list JSONB DEFAULT '[]',
+    is_active BOOLEAN DEFAULT TRUE,
+    last_run_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
--- Warehouses Table
+-- 5. WAREHOUSE MANAGEMENT SCHEMAS
+
 CREATE TABLE public.warehouses (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     name TEXT UNIQUE NOT NULL,
@@ -221,7 +246,6 @@ CREATE TABLE public.warehouses (
     is_active BOOLEAN DEFAULT TRUE
 );
 
--- Warehouse Zones Table
 CREATE TABLE public.warehouse_zones (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     warehouse_id UUID REFERENCES public.warehouses(id) ON DELETE CASCADE NOT NULL,
@@ -229,14 +253,12 @@ CREATE TABLE public.warehouse_zones (
     description TEXT
 );
 
--- Warehouse Aisles Table
 CREATE TABLE public.warehouse_aisles (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     zone_id UUID REFERENCES public.warehouse_zones(id) ON DELETE CASCADE NOT NULL,
     label TEXT NOT NULL
 );
 
--- Warehouse Shelves Table
 CREATE TABLE public.warehouse_shelves (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     aisle_id UUID REFERENCES public.warehouse_aisles(id) ON DELETE CASCADE NOT NULL,
@@ -244,7 +266,6 @@ CREATE TABLE public.warehouse_shelves (
     max_capacity INTEGER DEFAULT 100
 );
 
--- Warehouse Bins Table
 CREATE TABLE public.warehouse_bins (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     shelf_id UUID REFERENCES public.warehouse_shelves(id) ON DELETE CASCADE NOT NULL,
@@ -255,7 +276,46 @@ CREATE TABLE public.warehouse_bins (
     pos_y FLOAT
 );
 
--- 4. SEEDING
+-- 6. COMPLIANCE & RAG ENGINE SCHEMAS
+
+CREATE TABLE public.compliance_policies (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    title TEXT NOT NULL,
+    source TEXT,
+    jurisdiction TEXT,
+    category TEXT,
+    applicable_record_types TEXT[],
+    retention_years INTEGER,
+    effective_date TEXT,
+    summary TEXT,
+    content TEXT NOT NULL,
+    chunk_index INTEGER DEFAULT 0,
+    embedding JSONB,
+    is_active BOOLEAN DEFAULT TRUE,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX idx_compliance_policies_jurisdiction ON public.compliance_policies(jurisdiction);
+CREATE INDEX idx_compliance_policies_category ON public.compliance_policies(category);
+CREATE INDEX idx_compliance_policies_is_active ON public.compliance_policies(is_active);
+
+CREATE TABLE public.compliance_queries (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id UUID NOT NULL,
+    query_text TEXT NOT NULL,
+    record_type_hint TEXT,
+    ai_response TEXT,
+    citations JSONB,
+    suggested_retention_years INTEGER,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX idx_compliance_queries_user_id ON public.compliance_queries(user_id);
+CREATE INDEX idx_compliance_queries_created_at ON public.compliance_queries(created_at DESC);
+
+-- 7. INITIAL SEED DATA
+
 -- Default Admin: admin@spidersmart.com / admin123
 INSERT INTO public.users (email, hashed_password, role, is_active)
 VALUES (

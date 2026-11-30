@@ -1,3 +1,4 @@
+from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from typing import List, Optional
 
@@ -21,7 +22,8 @@ class Settings(BaseSettings):
     AUDIT_LOG_READ_EVENTS: bool = False
     
     # AI & Copilot Configuration
-    # Get a free key at https://aistudio.google.com/
+    GROQ_API_KEY: Optional[str] = None
+    GROQ_MODEL: str = "llama-3.3-70b-versatile"
     GEMINI_API_KEY: Optional[str] = None
     NVIDIA_API_KEY: Optional[str] = None
     NVIDIA_MODEL: str = "nvidia/nemotron-3-ultra-550b-a55b"
@@ -29,7 +31,11 @@ class Settings(BaseSettings):
     # Background Scheduler
     RUN_SCHEDULER: bool = False
 
-    model_config = SettingsConfigDict(env_file=".env", case_sensitive=True)
+    model_config = SettingsConfigDict(
+        env_file=Path(__file__).parent.parent / ".env",
+        env_file_encoding="utf-8",
+        extra="ignore"
+    )
 
 
 settings = Settings()

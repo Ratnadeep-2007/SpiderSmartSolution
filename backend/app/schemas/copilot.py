@@ -5,9 +5,14 @@ class ChatMessage(BaseModel):
     role: str  # "user" or "assistant"
     content: str
 
+class ImageAttachment(BaseModel):
+    mime_type: str
+    data: str  # Base64 string
+
 class CopilotChatRequest(BaseModel):
     message: str
     history: Optional[List[ChatMessage]] = []
+    image: Optional[ImageAttachment] = None
 
 class CopilotChatResponse(BaseModel):
     response: str
@@ -19,6 +24,7 @@ class CopilotChatResponse(BaseModel):
 class CopilotExecuteRequest(BaseModel):
     action: str
     barcode: Optional[str] = None
+    barcodes: Optional[List[str]] = None
     reason: Optional[str] = None
     category_name: Optional[str] = None
     tag_name: Optional[str] = None

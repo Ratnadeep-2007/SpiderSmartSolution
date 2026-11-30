@@ -13,7 +13,9 @@ import {
   FileText, 
   History, 
   Copy, 
-  CheckCheck 
+  CheckCheck,
+  Paperclip,
+  Image as ImageIcon
 } from 'lucide-react'
 import api from '@/lib/api'
 import { cn } from '@/lib/utils'
@@ -23,6 +25,7 @@ interface ChatMessage {
   content: string
   records?: any[]
   auditLogs?: any[]
+  imagePreview?: string
 }
 
 interface Action {
@@ -35,7 +38,7 @@ export default function Copilot() {
   const [messages, setMessages] = useState<ChatMessage[]>([
     {
       role: 'assistant',
-      content: 'Hi! I am your SpiderSmart IMS Copilot. Ask me anything about the inventory records, legal holds, or how to navigate the system.',
+      content: 'Hi! I am your SpiderSmart IMS Copilot. Ask me anything about the inventory records, legal holds, or attach an image of a box/barcode label for OCR analysis.',
     },
   ])
   const [input, setInput] = useState('')
@@ -43,8 +46,15 @@ export default function Copilot() {
   const [actions, setActions] = useState<Action[]>([])
   const [pendingAction, setPendingAction] = useState<any>(null)
   const [copiedBarcode, setCopiedBarcode] = useState<string | null>(null)
+  const [selectedImage, setSelectedImage] = useState<{
+    file: File
+    previewUrl: string
+    base64: string
+    mimeType: string
+  } | null>(null)
   
   const messagesEndRef = useRef<HTMLDivElement>(null)
+  const fileInputRef = useRef<HTMLInputElement>(null)
   const navigate = useNavigate()
 
   const scrollToBottom = () => {
@@ -55,15 +65,43 @@ export default function Copilot() {
     if (isOpen) {
       scrollToBottom()
     }
-  }, [messages, isOpen, pendingAction])
+  }, [messages, isOpen, pendingAction, selectedImage])
+
+  const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    if (!file) return
+
+    const mimeType = file.type || 'image/png'
+    const reader = new FileReader()
+    reader.onloadend = () => {
+      const base64 = reader.result as string
+      setSelectedImage({
+        file,
+        previewUrl: URL.createObjectURL(file),
+        base64,
+        mimeType
+      })
+    }
+    reader.readAsDataURL(file)
+  }
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!input.trim() || loading || pendingAction) return
+    if ((!input.trim() && !selectedImage) || loading || pendingAction) return
 
     const userMessage = input.trim()
+    const currentImage = selectedImage
     setInput('')
-    setMessages((prev) => [...prev, { role: 'user', content: userMessage }])
+    setSelectedImage(null)
+
+    setMessages((prev) => [
+      ...prev,
+      {
+        role: 'user',
+        content: userMessage || (currentImage ? '[Attached Image for Analysis]' : ''),
+        imagePreview: currentImage?.previewUrl
+      }
+    ])
     setLoading(true)
     setActions([])
 
@@ -74,10 +112,19 @@ export default function Copilot() {
     }))
 
     try {
-      const response = await api.post('/copilot/chat', {
-        message: userMessage,
+      const payload: any = {
+        message: userMessage || 'Analyze the attached image and extract metadata or perform requested actions.',
         history: historyPayload,
-      })
+      }
+
+      if (currentImage) {
+        payload.image = {
+          mime_type: currentImage.mimeType,
+          data: currentImage.base64
+        }
+      }
+
+      const response = await api.post('/copilot/chat', payload)
 
       const reply = response.data.response
       const suggestedActions = response.data.actions_suggested || []
@@ -104,7 +151,7 @@ export default function Copilot() {
         ...prev,
         {
           role: 'assistant',
-          content: 'Sorry, I encountered an error. Please check your connection or try again later.',
+          content: 'Sorry, I encountered an error processing your request. Please try again.',
         },
       ])
     } finally {
@@ -278,6 +325,13 @@ export default function Copilot() {
               >
                 {/* Chat message content */}
                 <div className="whitespace-pre-wrap">
+                  {msg.imagePreview && (
+                    <img 
+                      src={msg.imagePreview} 
+                      alt="User attachment" 
+                      className="max-h-36 w-auto rounded-lg mb-2 object-cover border border-white/20 shadow-sm" 
+                    />
+                  )}
                   {msg.role === 'user' ? msg.content : parseMarkdown(msg.content)}
                 </div>
 
@@ -435,8 +489,12 @@ export default function Copilot() {
                   ⚠️ Action Confirmation Required
                 </p>
                 <div className="text-[11px] text-muted-foreground space-y-1 bg-card/40 p-2 rounded-lg border border-amber-500/15 font-mono">
-                  <div>**Action:** <span className="uppercase text-foreground">{pendingAction.action.replace('_', ' ')}</span></div>
+                  <div>**Action:** <span className="uppercase text-foreground">{pendingAction.action.replace(/_/g, ' ')}</span></div>
                   {pendingAction.barcode && <div>**Barcode:** <span className="text-foreground">{pendingAction.barcode}</span></div>}
+                  {pendingAction.barcodes && <div>**Barcodes:** <span className="text-foreground">{pendingAction.barcodes.join(', ')}</span></div>}
+                  {pendingAction.department && <div>**Department Filter:** <span className="text-foreground">{pendingAction.department}</span></div>}
+                  {pendingAction.location && <div>**Location Filter:** <span className="text-foreground">{pendingAction.location}</span></div>}
+                  {pendingAction.entity && <div>**Entity Filter:** <span className="text-foreground">{pendingAction.entity}</span></div>}
                   {pendingAction.box_barcode && <div>**New Box Barcode:** <span className="text-foreground">{pendingAction.box_barcode}</span></div>}
                   {pendingAction.category_name && <div>**Category:** <span className="text-foreground">{pendingAction.category_name}</span></div>}
                   {pendingAction.tag_name && <div>**Tag:** <span className="text-foreground">{pendingAction.tag_name}</span></div>}
@@ -464,19 +522,56 @@ export default function Copilot() {
             <div ref={messagesEndRef} />
           </div>
 
+          {/* Selected Image Preview Bar */}
+          {selectedImage && (
+            <div className="px-3 py-2 flex items-center justify-between border-t bg-card/60 animate-in slide-in-from-bottom-1">
+              <div className="flex items-center space-x-2">
+                <img src={selectedImage.previewUrl} alt="Upload preview" className="h-9 w-9 rounded-lg border object-cover shadow-sm" />
+                <div className="flex flex-col">
+                  <span className="text-xs font-medium text-foreground truncate max-w-[200px]">{selectedImage.file.name}</span>
+                  <span className="text-[10px] text-muted-foreground uppercase">{selectedImage.mimeType}</span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedImage(null)}
+                className="rounded-full p-1 hover:bg-muted text-muted-foreground hover:text-foreground transition-colors"
+                title="Remove attachment"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
           {/* Input Form */}
           <form onSubmit={handleSend} className="border-t p-3 bg-card flex items-center space-x-2 shadow-inner">
+            <input
+              type="file"
+              ref={fileInputRef}
+              accept="image/*,application/pdf"
+              onChange={handleFileSelect}
+              className="hidden"
+            />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={!!pendingAction || loading}
+              title="Attach photo/image for barcode OCR analysis"
+              className="rounded-lg p-2 text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors disabled:opacity-50"
+            >
+              <Paperclip className="h-4 w-4" />
+            </button>
             <input
               type="text"
               value={input}
               onChange={(e) => setInput(e.target.value)}
               disabled={!!pendingAction || loading}
-              placeholder={pendingAction ? "Please confirm or cancel action..." : "Ask Copilot..."}
+              placeholder={pendingAction ? "Please confirm or cancel action..." : selectedImage ? "Add notes or ask Copilot..." : "Ask Copilot or attach label photo..."}
               className="flex-1 rounded-lg border bg-background px-3 py-2 text-sm focus:outline-none focus:ring-1 focus:ring-primary focus:border-primary placeholder:text-muted-foreground disabled:opacity-50"
             />
             <button
               type="submit"
-              disabled={!input.trim() || loading || !!pendingAction}
+              disabled={(!input.trim() && !selectedImage) || loading || !!pendingAction}
               className="rounded-lg bg-primary p-2 text-primary-foreground hover:bg-primary/90 disabled:opacity-50 transition-colors shadow-md hover:shadow-lg active:scale-95 duration-100"
             >
               <Send className="h-4 w-4" />

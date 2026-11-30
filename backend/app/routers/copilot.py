@@ -134,19 +134,19 @@ GEMINI_FUNCTIONS = [
     },
     {
         "name": "create_record",
-        "description": "Creates a new physical inventory record in the system.",
+        "description": "Creates a new physical inventory record in the system. IMPORTANT: Only call this tool when the user has provided ALL required fields (box_barcode, file_barcode, description, record_date, entity, department, location). Do NOT call this tool with missing, default, or manufactured placeholder arguments.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
-                "box_barcode": {"type": "STRING", "description": "Unique Box Barcode."},
-                "file_barcode": {"type": "STRING", "description": "Unique File Barcode."},
-                "description": {"type": "STRING", "description": "Detailed description of contents."},
-                "record_date": {"type": "STRING", "description": "Date of record creation (YYYY-MM-DD)."},
-                "entity": {"type": "STRING", "description": "Optional Entity name (defaults to Spider Smart)."},
-                "department": {"type": "STRING", "description": "Optional Department name (defaults to Finance)."},
-                "location": {"type": "STRING", "description": "Optional Location name (defaults to Warehouse A)."}
+                "box_barcode": {"type": "STRING", "description": "Unique Box Barcode provided by user."},
+                "file_barcode": {"type": "STRING", "description": "Unique File Barcode provided by user."},
+                "description": {"type": "STRING", "description": "Detailed description of contents provided by user."},
+                "record_date": {"type": "STRING", "description": "Date of record creation in YYYY-MM-DD format provided by user."},
+                "entity": {"type": "STRING", "description": "Entity name provided by user."},
+                "department": {"type": "STRING", "description": "Department name provided by user."},
+                "location": {"type": "STRING", "description": "Storage location name provided by user."}
             },
-            "required": ["box_barcode", "file_barcode", "description", "record_date"]
+            "required": ["box_barcode", "file_barcode", "description", "record_date", "entity", "department", "location"]
         }
     },
     {
@@ -224,62 +224,106 @@ GEMINI_FUNCTIONS = [
             },
             "required": ["barcode", "version"]
         }
+    },
+    {
+        "name": "batch_apply_legal_hold",
+        "description": "Applies a legal hold to multiple inventory records matching a department, location, entity, or explicit list of barcodes.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "department": {"type": "STRING", "description": "Filter records by department name."},
+                "location": {"type": "STRING", "description": "Filter records by warehouse location."},
+                "entity": {"type": "STRING", "description": "Filter records by entity name."},
+                "barcodes": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "List of specific box or file barcodes."},
+                "reason": {"type": "STRING", "description": "The audit or legal reason for applying hold."}
+            },
+            "required": ["reason"]
+        }
+    },
+    {
+        "name": "batch_add_tag",
+        "description": "Appends a tag to multiple inventory records matching department, location, entity, or list of barcodes.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "department": {"type": "STRING", "description": "Filter records by department name."},
+                "location": {"type": "STRING", "description": "Filter records by warehouse location."},
+                "entity": {"type": "STRING", "description": "Filter records by entity name."},
+                "barcodes": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "List of specific box or file barcodes."},
+                "tag_name": {"type": "STRING", "description": "Tag to append to matching records."}
+            },
+            "required": ["tag_name"]
+        }
     }
 ]
 
 # Helper functions for AI Copilot Read Tools
-async def search_records_tool(db: AsyncSession, query: str, limit: int = 5) -> List[Dict[str, Any]]:
-    # Attempt Semantic Search first using Gemini Embeddings
+async def search_records_tool(db: AsyncSession, query: str, limit: int = 5, rrf_k: int = 60) -> List[Dict[str, Any]]:
+    """
+    Executes RRF Hybrid Search combining Dense Vector Cosine Distance (pgvector)
+    and Sparse Keyword / Full-Text Search.
+    RRF Score = sum(1 / (k + rank)) across dense and sparse retrievers.
+    """
     from ..services.embedding_service import get_embedding
+    
+    dense_results: List[InventoryRecord] = []
+    sparse_results: List[InventoryRecord] = []
+    
+    # 1. Dense Vector Search (Gemini text-embedding-004)
     try:
         query_emb = await get_embedding(query)
         if query_emb:
-            stmt = (
+            stmt_dense = (
                 select(InventoryRecord)
                 .where(
                     InventoryRecord.is_active == True,
                     InventoryRecord.embedding != None
                 )
                 .order_by(InventoryRecord.embedding.cosine_distance(query_emb).asc())
-                .limit(limit)
+                .limit(limit * 3)
             )
-            result = await db.execute(stmt)
-            records = result.scalars().all()
-            if records:
-                return [
-                    {
-                        "id": str(r.id),
-                        "box_barcode": r.box_barcode,
-                        "file_barcode": r.file_barcode,
-                        "description": r.description,
-                        "entity": r.entity,
-                        "department": r.department,
-                        "location": r.location,
-                        "disposition_status": r.disposition_status,
-                        "legal_hold": r.legal_hold,
-                        "tags": r.tags
-                    }
-                    for r in records
-                ]
+            res_dense = await db.execute(stmt_dense)
+            dense_results = list(res_dense.scalars().all())
     except Exception as sem_err:
-        logger.error(f"Semantic search in copilot failed, falling back to pattern matching: {str(sem_err)}")
+        logger.error(f"Dense vector search in copilot failed: {str(sem_err)}")
 
-    # Fallback to pattern matching
-    stmt = (
-        select(InventoryRecord)
-        .where(
-            InventoryRecord.is_active == True,
-            (InventoryRecord.description.ilike(f"%{query}%")) |
-            (InventoryRecord.box_barcode.ilike(f"%{query}%")) |
-            (InventoryRecord.file_barcode.ilike(f"%{query}%")) |
-            (InventoryRecord.entity.ilike(f"%{query}%")) |
-            (InventoryRecord.department.ilike(f"%{query}%")) |
-            (InventoryRecord.location.ilike(f"%{query}%"))
+    # 2. Sparse Keyword & Full-Text Search
+    try:
+        stmt_sparse = (
+            select(InventoryRecord)
+            .where(
+                InventoryRecord.is_active == True,
+                (InventoryRecord.search_vector.op('@@')(func.plainto_tsquery('english', query))) |
+                (InventoryRecord.description.ilike(f"%{query}%")) |
+                (InventoryRecord.box_barcode.ilike(f"%{query}%")) |
+                (InventoryRecord.file_barcode.ilike(f"%{query}%")) |
+                (InventoryRecord.entity.ilike(f"%{query}%")) |
+                (InventoryRecord.department.ilike(f"%{query}%")) |
+                (InventoryRecord.location.ilike(f"%{query}%"))
+            )
+            .order_by(func.ts_rank(InventoryRecord.search_vector, func.plainto_tsquery('english', query)).desc())
+            .limit(limit * 3)
         )
-        .limit(limit)
-    )
-    result = await db.execute(stmt)
-    records = result.scalars().all()
+        res_sparse = await db.execute(stmt_sparse)
+        sparse_results = list(res_sparse.scalars().all())
+    except Exception as sparse_err:
+        logger.error(f"Sparse keyword search in copilot failed: {str(sparse_err)}")
+
+    # Combine using Reciprocal Rank Fusion (RRF)
+    rrf_scores: Dict[uuid.UUID, float] = {}
+    record_map: Dict[uuid.UUID, InventoryRecord] = {}
+
+    for rank, rec in enumerate(dense_results, start=1):
+        record_map[rec.id] = rec
+        rrf_scores[rec.id] = rrf_scores.get(rec.id, 0.0) + (1.0 / (rrf_k + rank))
+
+    for rank, rec in enumerate(sparse_results, start=1):
+        record_map[rec.id] = rec
+        rrf_scores[rec.id] = rrf_scores.get(rec.id, 0.0) + (1.0 / (rrf_k + rank))
+
+    sorted_ids = sorted(rrf_scores.keys(), key=lambda r_id: rrf_scores[r_id], reverse=True)
+    records = [record_map[r_id] for r_id in sorted_ids[:limit]]
+
     return [
         {
             "id": str(r.id),
@@ -568,12 +612,12 @@ async def run_tool_action(db: AsyncSession, action_data: Dict[str, Any], user_id
         file_barcode = action_data.get("file_barcode")
         description = action_data.get("description")
         record_date_str = action_data.get("record_date")
-        entity_name = action_data.get("entity", "Spider Smart")
-        dept_name = action_data.get("department", "Finance")
-        loc_name = action_data.get("location", "Warehouse A")
+        entity_name = action_data.get("entity")
+        dept_name = action_data.get("department")
+        loc_name = action_data.get("location")
         
-        if not box_barcode or not file_barcode or not description or not record_date_str:
-            return "Error: Missing box_barcode, file_barcode, description, or record_date."
+        if not box_barcode or not file_barcode or not description or not record_date_str or not entity_name or not dept_name or not loc_name:
+            return "Error: Missing required fields. Please ask the user to specify Box Barcode, File Barcode, Description, Record Date (YYYY-MM-DD), Entity, Department, and Storage Location."
             
         try:
             record_date = datetime.strptime(record_date_str, "%Y-%m-%d").date()
@@ -743,6 +787,83 @@ async def run_tool_action(db: AsyncSession, action_data: Dict[str, Any], user_id
         if not reverted_record:
             return f"Error: Version '{version_num}' not found for record '{barcode}' or user lacks permissions."
         return f"Success: Reverted record '{barcode}' to version {version_num} snapshot."
+
+    elif action == "batch_apply_legal_hold":
+        dept = action_data.get("department")
+        loc = action_data.get("location")
+        ent = action_data.get("entity")
+        barcodes = action_data.get("barcodes", [])
+        
+        stmt = select(InventoryRecord).where(InventoryRecord.is_active == True)
+        if barcodes:
+            stmt = stmt.where((InventoryRecord.box_barcode.in_(barcodes)) | (InventoryRecord.file_barcode.in_(barcodes)))
+        if dept:
+            stmt = stmt.where(InventoryRecord.department.ilike(f"%{dept}%"))
+        if loc:
+            stmt = stmt.where(InventoryRecord.location.ilike(f"%{loc}%"))
+        if ent:
+            stmt = stmt.where(InventoryRecord.entity.ilike(f"%{ent}%"))
+            
+        res = await db.execute(stmt)
+        recs = res.scalars().all()
+        if not recs:
+            return "No matching active records found for batch legal hold."
+            
+        count = 0
+        for r in recs:
+            if not r.legal_hold:
+                r.legal_hold = True
+                count += 1
+                await create_audit_log(
+                    db,
+                    action="LEGAL_HOLD_APPLIED",
+                    performed_by=user_id,
+                    record_id=r.id,
+                    changes={"reason": reason, "triggered_by": "Copilot Batch Action"}
+                )
+        await db.commit()
+        return f"Success: Placed {count} matching records on legal hold. Reason: {reason}."
+
+    elif action == "batch_add_tag":
+        dept = action_data.get("department")
+        loc = action_data.get("location")
+        ent = action_data.get("entity")
+        barcodes = action_data.get("barcodes", [])
+        tag_name = action_data.get("tag_name")
+        if not tag_name:
+            return "Error: Missing tag_name parameter."
+            
+        stmt = select(InventoryRecord).where(InventoryRecord.is_active == True)
+        if barcodes:
+            stmt = stmt.where((InventoryRecord.box_barcode.in_(barcodes)) | (InventoryRecord.file_barcode.in_(barcodes)))
+        if dept:
+            stmt = stmt.where(InventoryRecord.department.ilike(f"%{dept}%"))
+        if loc:
+            stmt = stmt.where(InventoryRecord.location.ilike(f"%{loc}%"))
+        if ent:
+            stmt = stmt.where(InventoryRecord.entity.ilike(f"%{ent}%"))
+            
+        res = await db.execute(stmt)
+        recs = res.scalars().all()
+        if not recs:
+            return "No matching active records found for batch tagging."
+            
+        count = 0
+        for r in recs:
+            tags = set(r.tags or [])
+            if tag_name not in tags:
+                tags.add(tag_name)
+                r.tags = list(tags)
+                count += 1
+                await create_audit_log(
+                    db,
+                    action="UPDATE",
+                    performed_by=user_id,
+                    record_id=r.id,
+                    changes={"tags_added": [tag_name], "triggered_by": "Copilot Batch Action"}
+                )
+        await db.commit()
+        return f"Success: Added tag '{tag_name}' to {count} matching records."
         
     return f"Error: Unknown action '{action}'."
 
@@ -765,15 +886,14 @@ async def chat_with_copilot(
         context = {"total_records": 0, "holds_count": 0, "due_count": 0, "entities": [], "departments": []}
     
     # 2. Check if we have AI API keys
+    groq_api_key = settings.GROQ_API_KEY or os.getenv("GROQ_API_KEY")
     nvidia_api_key = settings.NVIDIA_API_KEY or os.getenv("NVIDIA_API_KEY")
     gemini_api_key = settings.GEMINI_API_KEY or os.getenv("GEMINI_API_KEY")
     
     # Gather comprehensive platform documentation
     platform_docs = get_platform_docs_comprehensive()
 
-    # --- Gemini-specific system prompt (clean: no conflicting JSON-block instructions) ---
-    # The Gemini API already knows about tools via functionDeclarations.
-    # Adding raw JSON instructions alongside native function calling confuses the model.
+    # --- Gemini & Groq system prompt ---
     gemini_system_prompt = (
         "You are the SpiderSmart IMS Copilot, an expert AI assistant for a physical Inventory Management System.\n"
         f"Current user: {current_user.email} (Role: {current_user.role})\n\n"
@@ -781,11 +901,20 @@ async def chat_with_copilot(
         f"- Active records: {context['total_records']} | Records on legal hold: {context['holds_count']} | Records due for disposal: {context['due_count']}\n"
         f"- Entities in system: {', '.join(context['entities']) or 'None yet'} | Departments: {', '.join(context['departments']) or 'None yet'}\n\n"
         f"{platform_docs}\n\n"
+        "=== MULTI-MODAL & OCR VISION INSTRUCTIONS ===\n"
+        "- If an image or document is attached (e.g. photo of physical box barcode label, invoice, asset tag, or record sheet), perform OCR and visual analysis.\n"
+        "- Extract box barcodes, file barcodes, description details, dates, entity, department, and location.\n"
+        "- If the user asks to create a record from the image, call `create_record` with the extracted parameters.\n"
+        "- If the user asks to search or verify a record from the image, call `search_records` or `get_record_details` using the extracted barcode.\n\n"
+        "=== STRICT RECORD CREATION RULES (CRITICAL) ===\n"
+        "- When a user asks to create a record (e.g. 'create a record'), NEVER manufacture, invent, or inject default/placeholder values (such as 'A', 'RECORD', 'Spider Smart', 'Finance', 'Warehouse A', or today's date).\n"
+        "- Before invoking `create_record`, you MUST ask clarifying questions to gather all required parameters from the user: Box Barcode, File Barcode, Description, Record Date (YYYY-MM-DD), Entity, Department, and Storage Location.\n"
+        "- Only call `create_record` when the user has explicitly supplied or confirmed all of these values, or when an attached document/label image contains them.\n\n"
         "=== BEHAVIOUR RULES ===\n"
         "- For read queries (find records, list categories, get audit logs etc.) call the appropriate read function. The result will be returned to you so you can form a response.\n"
         "- For write actions (create record, place hold, add tag, dispose, revert version etc.) call the appropriate write function. The system will present a confirmation dialog to the user before executing.\n"
         "- NEVER output raw JSON blocks to describe tool calls. Always use your native function-calling capability.\n"
-        "- If the user request is missing required information (e.g. barcodes for a new record), ask clarifying questions before triggering any function.\n"
+        "- If the user request is missing required information (e.g. barcodes or metadata for a new record), ask clarifying questions before triggering any function.\n"
         "- Use markdown formatting in your text responses: **bold**, bullet lists, numbered steps. The UI renders markdown properly.\n"
         "- Be concise but thorough. Guide users step-by-step when explaining how to use a feature."
     )
@@ -833,18 +962,199 @@ async def chat_with_copilot(
     GEMINI_TIMEOUTS = {
         "gemini-2.5-pro": 40.0,
         "gemini-1.5-pro": 30.0,
-        "gemini-2.5-flash": 15.0,
+        "gemini-2.0-flash": 15.0,
         "gemini-1.5-flash": 10.0,
     }
 
-    if gemini_api_key:
+    # 1. Groq API Flow (Prioritized for maximum speed & reliability)
+    if groq_api_key:
+        logger.info(f"Groq API Key loaded: {groq_api_key[:8]}...")
+        def sanitize_schema(obj):
+            if isinstance(obj, dict):
+                new_obj = {}
+                for k, v in obj.items():
+                    if k == "type" and isinstance(v, str):
+                        new_obj[k] = v.lower()
+                    else:
+                        new_obj[k] = sanitize_schema(v)
+                return new_obj
+            elif isinstance(obj, list):
+                return [sanitize_schema(item) for item in obj]
+            return obj
+
+        GROQ_TOOLS = [
+            {
+                "type": "function",
+                "function": {
+                    "name": fn["name"],
+                    "description": fn["description"],
+                    "parameters": sanitize_schema(fn.get("parameters", {"type": "object", "properties": {}}))
+                }
+            }
+            for fn in GEMINI_FUNCTIONS
+        ]
+        messages = [{"role": "system", "content": gemini_system_prompt}]
+        for hist in payload.history:
+            role = "user" if hist.role == "user" else "assistant"
+            messages.append({"role": role, "content": hist.content})
+
+        user_msg = payload.message
+        if payload.image and payload.image.data:
+            user_msg += "\n[Note: Image attached for visual context]"
+        messages.append({"role": "user", "content": user_msg})
+
+        groq_model = settings.GROQ_MODEL or "llama-3.3-70b-versatile"
+        max_iterations = 5
+        for iteration in range(max_iterations):
+            try:
+                url = "https://api.groq.com/openai/v1/chat/completions"
+                headers = {
+                    "Authorization": f"Bearer {groq_api_key}",
+                    "Content-Type": "application/json"
+                }
+                body = {
+                    "model": groq_model,
+                    "messages": messages,
+                    "tools": GROQ_TOOLS,
+                    "tool_choice": "auto",
+                    "temperature": 0.2,
+                    "max_tokens": 1024
+                }
+                async with httpx.AsyncClient() as client:
+                    resp = await client.post(url, json=body, headers=headers, timeout=20.0)
+
+                logger.info(f"Groq API Response Status: {resp.status_code}")
+                if resp.status_code == 200:
+                    choice = resp.json()["choices"][0]
+                    msg_obj = choice.get("message", {})
+                    content_str = msg_obj.get("content")
+                    tool_calls = msg_obj.get("tool_calls", [])
+
+                    if tool_calls:
+                        tc = tool_calls[0]["function"]
+                        tool_name = tc["name"]
+                        try:
+                            args = json.loads(tc["arguments"])
+                        except Exception:
+                            args = {}
+
+                        # Strict validation for create_record: never accept manufactured/example/placeholder fields
+                        if tool_name == "create_record":
+                            req_fields = ["box_barcode", "file_barcode", "description", "record_date", "entity", "department", "location"]
+                            
+                            def is_fake_value(val_str: str) -> bool:
+                                v = str(val_str).strip().lower()
+                                if not v or len(v) < 2:
+                                    return True
+                                fake_tokens = ["example", "sample", "placeholder", "dummy", "default", "record for me", "unknown", "fake", "test value"]
+                                return any(ft in v for ft in fake_tokens)
+
+                            missing = []
+                            for f in req_fields:
+                                val = str(args.get(f, ""))
+                                if is_fake_value(val):
+                                    missing.append(f)
+
+                            if missing:
+                                field_names = {
+                                    "box_barcode": "Box Barcode (e.g. BOX-2025-001)",
+                                    "file_barcode": "File Barcode (e.g. FIL-2025-001)",
+                                    "description": "Description of contents",
+                                    "record_date": "Record Date (YYYY-MM-DD)",
+                                    "entity": "Entity Name",
+                                    "department": "Department Name",
+                                    "location": "Storage Location"
+                                }
+                                missing_bullets = "\n".join([f"• **{field_names.get(m, m)}**" for m in missing])
+                                ai_text = (
+                                    "To create a physical record in the system, please provide values for the following required fields:\n\n"
+                                    f"{missing_bullets}\n\n"
+                                    "📷 *Alternatively, attach a photo of the box or file barcode label for automated OCR extraction.*"
+                                )
+                                break
+
+                        write_functions = {
+                            "apply_legal_hold", "remove_legal_hold", "set_category",
+                            "add_tag", "create_record", "edit_record", "dispose_record",
+                            "create_location", "create_category", "trigger_retention_sweep",
+                            "revert_record_version", "batch_apply_legal_hold", "batch_add_tag"
+                        }
+
+                        if tool_name in write_functions:
+                            pending_action = {"action": tool_name, **args}
+                            action_display = tool_name.replace("_", " ").upper()
+                            barcode_str = f" for barcode '{args.get('barcode')}'" if args.get('barcode') else ""
+                            ai_text = f"I've prepared the database action: **{action_display}**{barcode_str}.\n\n⚠️ **Action requires your permission.**"
+                            break
+
+                        logger.info(f"Groq Copilot executing tool: {tool_name} with args: {args}")
+                        tool_result = None
+                        if tool_name == "search_records":
+                            tool_result = await search_records_tool(db, args.get("query", ""), args.get("limit", 5))
+                            fetched_records = tool_result
+                        elif tool_name == "get_record_details":
+                            tool_result = await get_record_details_tool(db, args.get("barcode", ""))
+                            if "error" not in tool_result:
+                                fetched_records = [tool_result]
+                        elif tool_name == "list_record_versions":
+                            tool_result = await list_record_versions_tool(db, args.get("barcode", ""))
+                        elif tool_name == "list_categories":
+                            tool_result = await list_categories_tool(db)
+                        elif tool_name == "list_locations":
+                            tool_result = await list_locations_tool(db)
+                        elif tool_name == "list_departments":
+                            tool_result = await list_departments_tool(db)
+                        elif tool_name == "query_audit_logs":
+                            tool_result = await query_audit_logs_tool(db, args.get("barcode"), args.get("limit", 10))
+                            if isinstance(tool_result, list):
+                                fetched_audit_logs = tool_result
+                        else:
+                            tool_result = {"error": f"Unknown tool '{tool_name}'"}
+
+                        messages.append(msg_obj)
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": tool_calls[0]["id"],
+                            "content": json.dumps(tool_result)
+                        })
+                        continue
+
+                    if content_str:
+                        ai_text = content_str
+                        break
+                else:
+                    logger.error(f"Groq API error {resp.status_code}: {resp.text[:200]}")
+                    break
+            except Exception as g_err:
+                logger.error(f"Groq API call exception: {str(g_err)}")
+                break
+
+    # 2. Native Gemini Function Calling flow
+    elif gemini_api_key:
         # 1. Native Gemini Function Calling flow (Prioritized)
         # History is sent as actual conversation turns; system context via systemInstruction
         contents = []
         for hist in payload.history:
             role = "user" if hist.role == "user" else "model"
             contents.append({"role": role, "parts": [{"text": hist.content}]})
-        contents.append({"role": "user", "parts": [{"text": payload.message}]})
+        
+        user_parts = []
+        if payload.message:
+            user_parts.append({"text": payload.message})
+        if payload.image and payload.image.data:
+            b64_data = payload.image.data
+            if "," in b64_data:
+                b64_data = b64_data.split(",", 1)[1]
+            user_parts.append({
+                "inlineData": {
+                    "mimeType": payload.image.mime_type or "image/png",
+                    "data": b64_data
+                }
+            })
+        if not user_parts:
+            user_parts.append({"text": "Analyze the attached image and assist me."})
+            
+        contents.append({"role": "user", "parts": user_parts})
 
         max_iterations = 5
         for iteration in range(max_iterations):
@@ -853,7 +1163,7 @@ async def chat_with_copilot(
 
             # Call Gemini generateContent API
             # Start with flash models (faster, cheaper) — Pro last as fallback
-            for model_name in ["gemini-2.5-flash", "gemini-1.5-flash", "gemini-1.5-pro", "gemini-2.5-pro"]:
+            for model_name in ["gemini-2.0-flash", "gemini-1.5-flash", "gemini-1.5-pro", "gemini-2.5-pro"]:
                 try:
                     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={gemini_api_key}"
                     payload_data = {
@@ -906,7 +1216,7 @@ async def chat_with_copilot(
                     "apply_legal_hold", "remove_legal_hold", "set_category",
                     "add_tag", "create_record", "edit_record", "dispose_record",
                     "create_location", "create_category", "trigger_retention_sweep",
-                    "revert_record_version"
+                    "revert_record_version", "batch_apply_legal_hold", "batch_add_tag"
                 }
                 
                 if tool_name in write_functions:

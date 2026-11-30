@@ -292,15 +292,36 @@ async def list_query_history(db: AsyncSession, user_id: uuid.UUID, limit: int = 
 # ---------------------------------------------------------------------------
 
 GEMINI_MODELS = [
-    "gemini-2.5-flash",
+    "gemini-2.0-flash",
     "gemini-1.5-pro",
     "gemini-1.5-flash",
 ]
 
 async def _call_gemini(prompt: str) -> tuple[str, Dict]:
+    groq_key = settings.GROQ_API_KEY or os.getenv("GROQ_API_KEY")
+    if groq_key:
+        try:
+            url = "https://api.groq.com/openai/v1/chat/completions"
+            payload = {
+                "model": settings.GROQ_MODEL or "llama-3.3-70b-versatile",
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.2,
+                "response_format": {"type": "json_object"}
+            }
+            async with httpx.AsyncClient(timeout=25.0) as client:
+                resp = await client.post(url, json=payload, headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"})
+            if resp.status_code == 200:
+                raw_text = resp.json()["choices"][0]["message"]["content"].strip()
+                parsed = json.loads(raw_text)
+                return raw_text, parsed
+            else:
+                logger.warning(f"Groq compliance call returned status {resp.status_code}: {resp.text[:200]}")
+        except Exception as exc:
+            logger.warning(f"Groq compliance call exception: {exc}")
+
     key = settings.GEMINI_API_KEY
     if not key:
-        fallback = '{"narrative": "AI is not configured. Please add a GEMINI_API_KEY.", "suggested_retention_years": null, "confidence": "LOW", "key_takeaways": [], "citations_used": []}'
+        fallback = '{"narrative": "AI is not configured. Please set GROQ_API_KEY or GEMINI_API_KEY.", "suggested_retention_years": null, "confidence": "LOW", "key_takeaways": [], "citations_used": []}'
         return fallback, json.loads(fallback)
 
     for model in GEMINI_MODELS:
